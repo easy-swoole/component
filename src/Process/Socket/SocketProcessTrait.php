@@ -71,11 +71,7 @@ trait SocketProcessTrait
         }
 
         // 仅在业务处理了异常并允许重试时退避，避免描述符耗尽时空转。
-        if (Coroutine::getCid() >= 0) {
-            Coroutine::sleep(0.1);
-        } else {
-            usleep(100_000);
-        }
+        Coroutine::sleep(0.1);
     }
 
     private function handleConnection(Socket $client): void
