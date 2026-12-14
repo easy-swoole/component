@@ -90,6 +90,82 @@ final class AbstractProcessTest extends TestCase
         self::assertTrue($removed);
     }
 
+    public static function restartCases(): array
+    {
+        return [
+            'same name' => ['worker', 'worker', true, true],
+            'unnamed workers' => [null, null, true, true],
+            'different name' => ['worker', 'other', true, false],
+            'framework worker' => ['worker', 'worker', false, false],
+        ];
+    }
+
+    #[DataProvider('restartCases')]
+    public function testRegistrationOnlyRemovesDeadCustomProcessesWithMatchingName(
+        ?string $oldName,
+        ?string $newName,
+        bool $custom,
+        bool $shouldRemove
+    ): void {
+        $config = $this->config(Config::PIPE_TYPE_SOCK_DGRAM);
+        $config->setProcessName($oldName);
+        $table = Manager::getInstance()->getProcessTable();
+        $old = (new EchoProcess($config))->getProcess();
+        $oldPid = $this->start($old);
+        try {
+            $old->write('ready');
+            self::assertSame('ack:ready', $this->readWithTimeout($old));
+        } finally {
+            Process::kill($oldPid, SIGKILL);
+            $result = Process::wait(true);
+        }
+        try {
+            self::assertSame(SIGKILL, $result['signal']);
+            // 直接读取共享表，避免 Manager::info() 提前清理失效 PID。
+            self::assertTrue($table->exist((string) $oldPid));
+            if (!$custom) {
+                $table->set((string) $oldPid, ['customProcess' => 0]);
+            }
+            $config->setProcessName($newName);
+            $replacement = (new EchoProcess($config))->getProcess();
+            $pid = $this->start($replacement);
+            try {
+                $replacement->write('ready');
+                self::assertSame('ack:ready', $this->readWithTimeout($replacement));
+                self::assertSame(!$shouldRemove, $table->exist((string) $oldPid));
+                self::assertSame($pid, $table->get((string) $pid, 'pid'));
+            } finally {
+                $this->terminate($pid);
+            }
+        } finally {
+            $table->del((string) $oldPid);
+        }
+    }
+
+    public function testRegistrationPreservesLiveWorkersWithTheSameName(): void
+    {
+        $config = $this->config(Config::PIPE_TYPE_SOCK_DGRAM);
+        $table = Manager::getInstance()->getProcessTable();
+        $first = (new EchoProcess($config))->getProcess();
+        $firstPid = $this->start($first);
+        try {
+            $first->write('first');
+            self::assertSame('ack:first', $this->readWithTimeout($first));
+            $second = (new EchoProcess($config))->getProcess();
+            $secondPid = $this->start($second);
+            try {
+                $second->write('second');
+                self::assertSame('ack:second', $this->readWithTimeout($second));
+                self::assertTrue($table->exist((string) $firstPid));
+                self::assertTrue($table->exist((string) $secondPid));
+            } finally {
+                $this->terminate($secondPid);
+            }
+        } finally {
+            $this->terminate($firstPid);
+        }
+    }
+
     public function testShutdownHookRunsOnce(): void
     {
         $counter = new Atomic(0);
@@ -161,6 +237,28 @@ final class AbstractProcessTest extends TestCase
         self::assertFalse(Manager::getInstance()->getProcessTable()->exist((string) $pid));
     }
 
+    #[DataProvider('coroutineModes')]
+    public function testRepeatedSigtermCannotInterruptShutdownHooks(bool $enableCoroutine): void
+    {
+        $config = $this->config(Config::PIPE_TYPE_SOCK_DGRAM);
+        $config->setEnableCoroutine($enableCoroutine);
+        $order = new Atomic(0);
+        $config->setArg($order);
+        $process = (new RepeatedSignalProcess($config))->getProcess();
+        $this->assertCleanExit($this->start($process));
+        self::assertSame(1234, $order->get());
+    }
+
+    public function testPhpExitRunsOnlyShutdownHook(): void
+    {
+        $config = $this->config(Config::PIPE_TYPE_NONE);
+        $order = new Atomic(0);
+        $config->setArg($order);
+        $pid = $this->start((new PhpExitProcess($config))->getProcess());
+        $this->assertCleanExit($pid);
+        self::assertSame(1, $order->get());
+    }
+
     public function testLifecycleEntryPointCannotBeOverridden(): void
     {
         self::assertTrue((new ReflectionMethod(AbstractProcess::class, '__start'))->isFinal());
@@ -206,6 +304,20 @@ final class AbstractProcessTest extends TestCase
         } while (microtime(true) < $deadline);
 
         throw new RuntimeException('等待子进程响应超时');
+    }
+
+    private function assertCleanExit(int $pid): void
+    {
+        $result = $this->waitUntil(static fn () => Process::wait(false));
+        if (!$result) {
+            Process::kill($pid, SIGKILL);
+            Process::wait(true);
+            self::fail('子进程未在限定时间内退出');
+        }
+        self::assertSame($pid, $result['pid']);
+        self::assertSame(0, $result['code']);
+        self::assertSame(0, $result['signal']);
+        self::assertFalse(Manager::getInstance()->getProcessTable()->exist((string) $pid));
     }
 
     private function terminate(int $pid): array
@@ -295,5 +407,58 @@ final class SignalFailureProcess extends AbstractProcess
     protected function onShutDown(): void
     {
         $this->getArg()->set($this->getArg()->get() * 10 + 3);
+    }
+}
+
+final class RepeatedSignalProcess extends AbstractProcess
+{
+    protected function run($arg): void
+    {
+        $this->delay(1, static fn () => Process::kill(getmypid(), SIGTERM));
+    }
+
+    protected function onSigTerm(): void
+    {
+        $this->record(1);
+        // 只在首次进入时触发重入，避免有缺陷的实现无限递归。
+        if ($this->getArg()->get() === 1) {
+            Process::kill(getmypid(), SIGTERM);
+            Coroutine::sleep(0.05);
+        }
+        $this->record(2);
+    }
+
+    protected function onShutDown(): void
+    {
+        $this->record(3);
+        Process::kill(getmypid(), SIGTERM);
+        Coroutine::sleep(0.05);
+        $this->record(4);
+    }
+
+    private function record(int $step): void
+    {
+        $order = $this->getArg();
+        $order->set($order->get() * 10 + $step);
+    }
+}
+
+final class PhpExitProcess extends AbstractProcess
+{
+    protected function run($arg): void
+    {
+        // 释放事件源，让 PHP 自然退出并执行注册的 shutdown 回调。
+        \Swoole\Timer::clearAll();
+        Process::signal(SIGTERM, null);
+    }
+
+    protected function onSigTerm(): void
+    {
+        $this->getArg()->add(10);
+    }
+
+    protected function onShutDown(): void
+    {
+        $this->getArg()->add(1);
     }
 }

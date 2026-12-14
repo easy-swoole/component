@@ -39,53 +39,44 @@ class Manager
 
     public function kill(int|string $pidOrGroupName, int $sig = SIGTERM): array
     {
-        $list = [];
-        if (is_numeric($pidOrGroupName)) {
-            $info = $this->table->get($pidOrGroupName);
-            if ($info) {
-                $list[$pidOrGroupName] = $pidOrGroupName;
-            }
-        } else {
-            foreach ($this->table as $key => $value) {
-                if ($value['group'] == $pidOrGroupName) {
-                    $list[$key] = $value;
-                }
-            }
+        $list = $this->findProcesses($pidOrGroupName);
+        // 按 PID 操作保留原始参数类型，按组操作返回完整记录。
+        if ($list && is_numeric($pidOrGroupName)) {
+            $list[$pidOrGroupName] = $pidOrGroupName;
         }
-        $this->clearPid($list);
+
+        $list = $this->clearPid($list);
         foreach ($list as $pid => $value) {
             Process::kill($pid, $sig);
         }
         return $list;
     }
 
-    public function info(int|string|null $pidOrGroupName = null):array
+    public function info(int|string|null $pidOrGroupName = null): array
     {
-        $list = [];
-        if ($pidOrGroupName == null) {
-            foreach ($this->table as $pid => $value) {
-                $list[$pid] = $value;
-            }
-        } else if (is_numeric($pidOrGroupName)) {
-            $info = $this->table->get($pidOrGroupName);
-            if ($info) {
-                $list[$pidOrGroupName] = $info;
-            }
-        } else {
-            foreach ($this->table as $key => $value) {
-                if ($value['group'] == $pidOrGroupName) {
-                    $list[$key] = $value;
-                }
-            }
+        $list = $this->clearPid($this->findProcesses($pidOrGroupName));
+        if (count($list) > 1) {
+            uasort($list, static function (array $a, array $b): int {
+                return ($b['group'] <=> $a['group']) ?: ($a['pid'] <=> $b['pid']);
+            });
+        }
+        return $list;
+    }
+
+    private function findProcesses(int|string|null $pidOrGroupName): array
+    {
+        if (is_numeric($pidOrGroupName)) {
+            $info = $this->table->get((string) $pidOrGroupName);
+            return $info ? [$pidOrGroupName => $info] : [];
         }
 
-        $sort = array_column($list, 'group');
-        array_multisort($sort, SORT_DESC, $list);
-        foreach ($list as $key => $value) {
-            unset($list[$key]);
-            $list[$value['pid']] = $value;
+        $list = [];
+        foreach ($this->table as $pid => $info) {
+            if ($pidOrGroupName === null || $info['group'] === $pidOrGroupName) {
+                $list[$pid] = $info;
+            }
         }
-        return $this->clearPid($list);
+        return $list;
     }
 
     public function addProcess(AbstractProcess $process): Manager

@@ -17,8 +17,8 @@ abstract class AbstractProcess
 {
     private Process $swooleProcess;
     private Config $config;
-    private ?int $heartBeatTimerId = null;
     private bool $pipeEventRegistered = false;
+    private bool $sigTermReceived = false;
     private bool $shutdownStarted = false;
 
     public function __construct(...$args)
@@ -80,7 +80,7 @@ abstract class AbstractProcess
     {
         $table = Manager::getInstance()->getProcessTable();
         $this->registerProcess($table, $process);
-        $this->startHeartbeat($table, $process);
+        $this->startHeartbeat($table, $process->pid);
         $this->setProcessTitle($process);
         $this->registerPipeEvent($process);
         $this->registerShutdownHandlers($table, $process);
@@ -99,9 +99,26 @@ abstract class AbstractProcess
 
     private function registerProcess(Table $table, Process $process): void
     {
+        $name = $this->config->getProcessName() ?? '';
+        // 在遍历中删除 Table 记录可能跳过同一哈希桶中的其他记录。
+        $candidates = [];
+        foreach ($table as $pid => $info) {
+            if ($info['customProcess'] && $info['name'] === $name && (int) $pid !== $process->pid) {
+                $candidates[] = (int) $pid;
+            }
+        }
+
+        // ext-pcntl 为可选依赖，Linux 和 macOS 的 ESRCH 均为 3。
+        $noSuchProcess = defined('PCNTL_ESRCH') ? PCNTL_ESRCH : 3;
+        foreach ($candidates as $pid) {
+            if (!Process::kill($pid, 0) && swoole_errno() === $noSuchProcess) {
+                $table->del((string) $pid);
+            }
+        }
+
         $table->set($process->pid, [
             'pid' => $process->pid,
-            'name' => $this->config->getProcessName(),
+            'name' => $name,
             'group' => $this->config->getProcessGroup(),
             'startUpTime' => time(),
             'hash' => spl_object_hash($this->getProcess()),
@@ -109,10 +126,10 @@ abstract class AbstractProcess
         ]);
     }
 
-    private function startHeartbeat(Table $table, Process $process): void
+    private function startHeartbeat(Table $table, int $pid): void
     {
-        $this->heartBeatTimerId = \Swoole\Timer::tick(1000, function () use ($table, $process) {
-            $table->set($process->pid, [
+        \Swoole\Timer::tick(1000, static function () use ($table, $pid) {
+            $table->set($pid, [
                 'memoryUsage' => memory_get_usage(),
                 'memoryPeakUsage' => memory_get_peak_usage(true),
                 'lastHeartBeat' => time(),
@@ -150,62 +167,63 @@ abstract class AbstractProcess
 
     private function registerShutdownHandlers(Table $table, Process $process): void
     {
-        // SIGTERM 的清理顺序固定为：业务信号钩子、关闭钩子、停止事件循环。
         Process::signal(SIGTERM, function () use ($table, $process) {
-            try {
-                $this->onSigTerm();
-            } catch (\Throwable $throwable) {
-                $this->onException($throwable, 'sigterm', $process);
-            } finally {
-                try {
-                    $this->shutdown($table, $process);
-                } finally {
-                    $this->stopEventLoop($process);
-                }
-            }
+            $this->shutdown($table, $process, true);
         });
         register_shutdown_function(function () use ($table, $process) {
-            $this->shutdown($table, $process);
+            $this->shutdown($table, $process, false);
         });
     }
 
-    /**
-     * 只注销当前组件注册的事件和心跳，避免误清理业务自行创建的定时器。
-     */
+    private function shutdown(Table $table, Process $process, bool $fromSignal): void
+    {
+        // 信号钩子可能挂起。阻止重复信号重入，同时保留 PHP 退出时的兜底清理。
+        if ($this->shutdownStarted || ($fromSignal && $this->sigTermReceived)) {
+            return;
+        }
+
+        try {
+            $this->runShutdownHooks($fromSignal, $process);
+        } finally {
+            // clearAll 同时清除进程心跳和业务定时器。
+            Timer::getInstance()->clearAll();
+            $table->del((string) $process->pid);
+            if ($fromSignal) {
+                $this->stopEventLoop($process);
+            }
+        }
+    }
+
+    private function runShutdownHooks(bool $fromSignal, Process $process): void
+    {
+        try {
+            if ($fromSignal) {
+                $this->sigTermReceived = true;
+                $this->onSigTerm();
+            }
+        } catch (\Throwable $throwable) {
+            $this->onException($throwable, 'sigterm', $process);
+        } finally {
+            $this->shutdownStarted = true;
+            try {
+                $this->onShutDown();
+            } catch (\Throwable $throwable) {
+                $this->onException($throwable);
+            }
+        }
+    }
+
     private function stopEventLoop(Process $process): void
     {
         if ($this->pipeEventRegistered) {
             Event::del($process->pipe);
             $this->pipeEventRegistered = false;
         }
-        if ($this->heartBeatTimerId !== null) {
-            \Swoole\Timer::clear($this->heartBeatTimerId);
-            $this->heartBeatTimerId = null;
-        }
         Process::signal(SIGTERM, null);
         // 协程模式下需要让 shutdown 唤醒的协程恢复并使 run() 自然返回；
         // 立即退出事件循环会留下休眠协程，进而产生 deadlock 报错。
         if (!$this->config->isEnableCoroutine()) {
             Event::exit();
-        }
-    }
-
-    /**
-     * 执行幂等关闭：删除进程表记录，并保证业务关闭钩子最多执行一次。
-     */
-    private function shutdown(Table $table, Process $process): void
-    {
-        if ($this->shutdownStarted) {
-            return;
-        }
-        $this->shutdownStarted = true;
-        try {
-            $this->onShutDown();
-        } catch (\Throwable $throwable) {
-            $this->onException($throwable);
-        } finally {
-            Timer::getInstance()->clearAll();
-            $table->del((string) $process->pid);
         }
     }
 
