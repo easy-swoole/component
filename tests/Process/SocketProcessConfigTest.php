@@ -48,6 +48,18 @@ final class SocketProcessConfigTest extends TestCase
         self::assertSame(['l_linger' => 5, 'l_onoff' => 1], $config->getLinger());
     }
 
+    public function testSocketOptionsSurviveBeanHydrationAndSerialization(): void
+    {
+        $options = ['asyncCallback' => false, 'linger' => ['l_linger' => 5, 'l_onoff' => 1]];
+        foreach ([TcpProcessConfig::class, UnixProcessConfig::class] as $class) {
+            $config = new $class($options);
+            self::assertFalse($config->isAsyncCallback());
+            self::assertSame($options['linger'], $config->getLinger());
+            self::assertSame($options, array_intersect_key($config->toArray(), $options));
+            self::assertSame($config->toArray(), (new $class($config->toArray()))->toArray());
+        }
+    }
+
     public function testTcpPortRejectsNonIntegerValue(): void
     {
         $this->expectException(TypeError::class);

@@ -60,6 +60,7 @@ final class ManagerTest extends TestCase
         $manager = new Manager();
         $pid = getmypid();
         $row = $this->register($manager, $pid, 'worker');
+        self::assertTrue($manager->pidExist($pid));
         // 信号 0 仅探测存活状态。
         self::assertSame([$pid => $pid], $manager->kill($pid, 0));
         self::assertSame([$pid => (string) $pid], $manager->kill((string) $pid, 0));
@@ -93,6 +94,7 @@ final class ManagerTest extends TestCase
         $pid = $child->start();
         self::assertIsInt($pid);
         self::assertSame($pid, Process::wait(true)['pid']);
+        self::assertFalse($manager->pidExist($pid));
         $table = $manager->getProcessTable();
 
         $this->register($manager, $pid, 'worker');

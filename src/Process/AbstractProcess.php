@@ -108,10 +108,9 @@ abstract class AbstractProcess
             }
         }
 
-        // ext-pcntl 为可选依赖，Linux 和 macOS 的 ESRCH 均为 3。
-        $noSuchProcess = defined('PCNTL_ESRCH') ? PCNTL_ESRCH : 3;
+        $manager = Manager::getInstance();
         foreach ($candidates as $pid) {
-            if (!Process::kill($pid, 0) && swoole_errno() === $noSuchProcess) {
+            if (!$manager->pidExist($pid)) {
                 $table->del((string) $pid);
             }
         }

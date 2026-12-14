@@ -92,9 +92,16 @@ class Manager
         }
     }
 
-    public function pidExist(int $pid):bool
+    public function pidExist(int $pid): bool
     {
-        return Process::kill($pid, 0);
+        if (Process::kill($pid, 0)) {
+            return true;
+        }
+
+        // 只在 ESRCH 时判定 PID 失效，权限不足等探测错误不能作为删除依据。
+        // ext-pcntl 为可选依赖，Linux 和 macOS 的 ESRCH 均为 3。
+        $errno = swoole_errno();
+        return $errno !== (defined('PCNTL_ESRCH') ? PCNTL_ESRCH : 3);
     }
 
     protected function clearPid(array $list):array
