@@ -66,8 +66,10 @@ final class AbstractTcpProcessTest extends TestCase
                 0.05
             );
             if (is_resource($client)) {
+                stream_set_timeout($client, 2);
+                $response = fgets($client);
                 fclose($client);
-                return true;
+                return $response === "ready:{$port}\n";
             }
             usleep(10_000);
         } while (microtime(true) < $deadline);
@@ -78,8 +80,16 @@ final class AbstractTcpProcessTest extends TestCase
 
 final class TcpProcessForTest extends AbstractTcpProcess
 {
+    private int $port;
+
+    protected function onListenReady(): void
+    {
+        $this->port = $this->socketServer->getsockname()['port'];
+    }
+
     public function onAccept(Socket $socket): void
     {
+        $socket->sendAll("ready:{$this->port}\n");
         $socket->close();
     }
 }

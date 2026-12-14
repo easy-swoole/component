@@ -7,6 +7,7 @@
  */
 
 namespace EasySwoole\Component\Process;
+
 use EasySwoole\Component\Timer;
 use Swoole\Event;
 use Swoole\Process;
@@ -20,39 +21,9 @@ abstract class AbstractProcess
     private bool $pipeEventRegistered = false;
     private bool $shutdownStarted = false;
 
-
-    /**
-     * name  args  false 2 true
-     * AbstractProcess constructor.
-     * @param string $processName
-     * @param null $arg
-     * @param bool $redirectStdinStdout
-     * @param int $pipeType
-     * @param bool $enableCoroutine
-     */
     public function __construct(...$args)
     {
-        $arg1 = array_shift($args);
-        if($arg1 instanceof Config){
-            $this->config = $arg1;
-        }else{
-            $this->config = new Config();
-            $this->config->setProcessName($arg1);
-            $arg = array_shift($args);
-            $this->config->setArg($arg);
-            $redirectStdinStdout = (bool)array_shift($args) ?: false;
-            $this->config->setRedirectStdinStdout($redirectStdinStdout);
-            $pipeType = array_shift($args);
-            $pipeType = $pipeType === null ? Config::PIPE_TYPE_SOCK_DGRAM : $pipeType;
-            $this->config->setPipeType($pipeType);
-            $bool = array_shift($args);
-            if($bool === null){
-                $enableCoroutine = true;
-            }else{
-                $enableCoroutine = (bool)$bool;
-            }
-            $this->config->setEnableCoroutine($enableCoroutine);
-        }
+        $this->config = $this->resolveConfig($args);
         // 必须在创建子进程前初始化共享进程表，否则子进程内新建的 Table 无法被父进程读取。
         Manager::getInstance();
         $this->swooleProcess = new Process(
@@ -63,16 +34,31 @@ abstract class AbstractProcess
         );
     }
 
-    public function getProcess():Process
+    private function resolveConfig(array $args): Config
+    {
+        $first = array_shift($args);
+        if ($first instanceof Config) {
+            return $first;
+        }
+
+        // 兼容旧构造参数，0 是有效的无管道模式，false 表示关闭协程。
+        $config = new Config();
+        $config->setProcessName($first);
+        $config->setArg(array_shift($args));
+        $config->setRedirectStdinStdout((bool) array_shift($args));
+        $config->setPipeType(array_shift($args) ?? Config::PIPE_TYPE_SOCK_DGRAM);
+        $config->setEnableCoroutine((bool) (array_shift($args) ?? true));
+        return $config;
+    }
+
+    public function getProcess(): Process
     {
         return $this->swooleProcess;
     }
 
     public function addTick(int $ms, callable $call): int
     {
-        return Timer::getInstance()->loop(
-            $ms,$call
-        );
+        return Timer::getInstance()->loop($ms, $call);
     }
 
     public function clearTick(int|string $timerIdOrName): bool
@@ -82,68 +68,93 @@ abstract class AbstractProcess
 
     public function delay(int $ms, callable $call): int
     {
-        return Timer::getInstance()->after($ms,$call);
+        return Timer::getInstance()->after($ms, $call);
     }
 
-    /*
-     * 服务启动后才能获得到pid
-     */
-    public function getPid():?int
+    public function getPid(): ?int
     {
-        if(isset($this->swooleProcess->pid)){
-            return $this->swooleProcess->pid;
-        }else{
-            return null;
-        }
+        return $this->swooleProcess->pid ?? null;
     }
 
     final public function __start(Process $process): void
     {
         $table = Manager::getInstance()->getProcessTable();
-        $table->set($process->pid,[
-            'pid'=>$process->pid,
-            'name'=>$this->config->getProcessName(),
-            'group'=>$this->config->getProcessGroup(),
-            'startUpTime'=>time(),
-            "hash"=>spl_object_hash($this->getProcess()),
-            'customProcess'=>1
-        ]);
-        $this->heartBeatTimerId = \Swoole\Timer::tick(1000, function () use ($table, $process) {
-            $table->set($process->pid,[
-                'memoryUsage'=>memory_get_usage(),
-                'memoryPeakUsage'=>memory_get_peak_usage(true),
-                'lastHeartBeat'=>time()
-            ]);
-        });
-        
-        $banOS = ['Darwin','CYGWIN','WINNT'];
-        $canSetProcessName = true;
-        foreach ($banOS as $os){
-            if (strpos(PHP_OS, $os) !== false) {
-                $canSetProcessName = false;
-                break;
-            }
+        $this->registerProcess($table, $process);
+        $this->startHeartbeat($table, $process);
+        $this->setProcessTitle($process);
+        $this->registerPipeEvent($process);
+        $this->registerShutdownHandlers($table, $process);
+
+        try {
+            $this->run($this->config->getArg());
+        } catch (\Throwable $throwable) {
+            $this->onException($throwable, 'run', $process);
         }
 
-        if($canSetProcessName && !empty($this->getProcessName())){
-            $process->name($this->getProcessName());
+        // 协程模式由 Swoole 管理事件循环，重复 wait 在部分版本中会导致崩溃。
+        if (!$this->config->isEnableCoroutine()) {
+            Event::wait();
         }
-        // 无管道模式下 pipe 为无效描述符，不能注册到事件循环。
-        if ($this->config->getPipeType() !== Config::PIPE_TYPE_NONE && $process->pipe >= 0) {
-            Event::add($process->pipe, function () use ($process) {
-                try {
-                    $this->onPipeReadable($process);
-                } catch (\Throwable $throwable) {
-                    $this->onException($throwable, 'pipe_readable', $process);
-                }
-            });
-            $this->pipeEventRegistered = true;
+    }
+
+    private function registerProcess(Table $table, Process $process): void
+    {
+        $table->set($process->pid, [
+            'pid' => $process->pid,
+            'name' => $this->config->getProcessName(),
+            'group' => $this->config->getProcessGroup(),
+            'startUpTime' => time(),
+            'hash' => spl_object_hash($this->getProcess()),
+            'customProcess' => 1,
+        ]);
+    }
+
+    private function startHeartbeat(Table $table, Process $process): void
+    {
+        $this->heartBeatTimerId = \Swoole\Timer::tick(1000, function () use ($table, $process) {
+            $table->set($process->pid, [
+                'memoryUsage' => memory_get_usage(),
+                'memoryPeakUsage' => memory_get_peak_usage(true),
+                'lastHeartBeat' => time(),
+            ]);
+        });
+    }
+
+    private function setProcessTitle(Process $process): void
+    {
+        foreach (['Darwin', 'CYGWIN', 'WINNT'] as $os) {
+            if (str_contains(PHP_OS, $os)) {
+                return;
+            }
         }
+        $name = $this->getProcessName();
+        if (!empty($name)) {
+            $process->name($name);
+        }
+    }
+
+    private function registerPipeEvent(Process $process): void
+    {
+        if ($this->config->getPipeType() === Config::PIPE_TYPE_NONE || $process->pipe < 0) {
+            return;
+        }
+
+        $this->pipeEventRegistered = Event::add($process->pipe, function () use ($process) {
+            try {
+                $this->onPipeReadable($process);
+            } catch (\Throwable $throwable) {
+                $this->onException($throwable, 'pipe_readable', $process);
+            }
+        }) !== false;
+    }
+
+    private function registerShutdownHandlers(Table $table, Process $process): void
+    {
         // SIGTERM 的清理顺序固定为：业务信号钩子、关闭钩子、停止事件循环。
         Process::signal(SIGTERM, function () use ($table, $process) {
-            try{
+            try {
                 $this->onSigTerm();
-            }catch (\Throwable $throwable){
+            } catch (\Throwable $throwable) {
                 $this->onException($throwable, 'sigterm', $process);
             } finally {
                 try {
@@ -156,17 +167,6 @@ abstract class AbstractProcess
         register_shutdown_function(function () use ($table, $process) {
             $this->shutdown($table, $process);
         });
-        try{
-            $this->run($this->config->getArg());
-        }catch (\Throwable $throwable){
-            $this->onException($throwable, 'run', $process);
-        }
-        //加了 Event::wait() 在开启协程的时候，可能会crash，
-        //swoole v5.1.3 新版本为了防止出现这个情况，所以加了判断
-        //v4 v5的swoole 均有这个问题
-        if(!$this->config->isEnableCoroutine()){
-            Event::wait();
-        }
     }
 
     /**
@@ -219,12 +219,13 @@ abstract class AbstractProcess
         return $this->config->getProcessName();
     }
 
-    public function getConfig():Config
+    public function getConfig(): Config
     {
         return $this->config;
     }
 
-    protected function onException(\Throwable $throwable,...$args){
+    protected function onException(\Throwable $throwable, ...$args)
+    {
         throw $throwable;
     }
 

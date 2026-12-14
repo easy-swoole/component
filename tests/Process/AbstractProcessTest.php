@@ -72,8 +72,12 @@ final class AbstractProcessTest extends TestCase
 
         try {
             $info = $this->waitUntil(function () use ($pid) {
-                return Manager::getInstance()->info($pid)[$pid] ?? null;
+                $row = Manager::getInstance()->getProcessTable()->get((string) $pid);
+                return !empty($row['lastHeartBeat']) ? $row : null;
             });
+            self::assertIsArray($info);
+            self::assertGreaterThanOrEqual($info['startUpTime'], $info['lastHeartBeat']);
+            self::assertGreaterThan(0, $info['memoryUsage']);
             self::assertSame('phpunit-process', $info['name']);
             self::assertSame('phpunit', $info['group']);
         } finally {
@@ -118,6 +122,43 @@ final class AbstractProcessTest extends TestCase
         self::assertSame(0, $result['code']);
         self::assertSame(0, $result['signal']);
         self::assertSame(1, $counter->get());
+    }
+
+    public function testLegacyConstructorPreservesDefaultsAndExplicitFalseValues(): void
+    {
+        $defaults = (new IdleProcess('legacy', 'arg', null, null, null))->getConfig();
+        self::assertSame('legacy', $defaults->getProcessName());
+        self::assertSame('arg', $defaults->getArg());
+        self::assertFalse($defaults->isRedirectStdinStdout());
+        self::assertSame(Config::PIPE_TYPE_SOCK_DGRAM, $defaults->getPipeType());
+        self::assertTrue($defaults->isEnableCoroutine());
+
+        $process = new IdleProcess('legacy', 0, false, Config::PIPE_TYPE_NONE, false);
+        self::assertSame(0, $process->getArg());
+        self::assertSame(Config::PIPE_TYPE_NONE, $process->getConfig()->getPipeType());
+        self::assertFalse($process->getConfig()->isEnableCoroutine());
+        $config = $this->config(Config::PIPE_TYPE_NONE);
+        self::assertSame($config, (new IdleProcess($config))->getConfig());
+    }
+
+    #[DataProvider('coroutineModes')]
+    public function testSignalFailureStillRunsShutdownOnceAndRemovesTableEntry(bool $enableCoroutine): void
+    {
+        $config = $this->config(Config::PIPE_TYPE_SOCK_DGRAM);
+        $config->setEnableCoroutine($enableCoroutine);
+        $order = new Atomic(0);
+        $config->setArg($order);
+        $process = (new SignalFailureProcess($config))->getProcess();
+        $pid = $this->start($process);
+        try {
+            self::assertSame('ready', $this->readWithTimeout($process));
+        } finally {
+            $result = $this->terminate($pid);
+        }
+        self::assertSame(0, $result['code']);
+        self::assertSame(0, $result['signal']);
+        self::assertSame(123, $order->get());
+        self::assertFalse(Manager::getInstance()->getProcessTable()->exist((string) $pid));
     }
 
     public function testLifecycleEntryPointCannotBeOverridden(): void
@@ -227,5 +268,32 @@ final class CoroutineShutdownProcess extends IdleProcess
 
         Coroutine::sleep(0.01);
         $this->getArg()->add(1);
+    }
+}
+
+final class SignalFailureProcess extends AbstractProcess
+{
+    protected function run($arg): void
+    {
+        $this->getProcess()->write('ready');
+    }
+
+    protected function onSigTerm(): void
+    {
+        $this->getArg()->set(1);
+        throw new RuntimeException('signal failure');
+    }
+
+    protected function onException(\Throwable $throwable, ...$args): void
+    {
+        if ($throwable->getMessage() !== 'signal failure' || $args !== ['sigterm', $this->getProcess()]) {
+            throw $throwable;
+        }
+        $this->getArg()->set($this->getArg()->get() * 10 + 2);
+    }
+
+    protected function onShutDown(): void
+    {
+        $this->getArg()->set($this->getArg()->get() * 10 + 3);
     }
 }
