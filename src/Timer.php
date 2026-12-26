@@ -1,59 +1,85 @@
 <?php
-/**
- * Created by PhpStorm.
- * User: yf
- * Date: 2018-12-27
- * Time: 11:39
- */
+
+declare(strict_types=1);
 
 namespace EasySwoole\Component;
-use Swoole\Timer as SWTimer;
 
+use RuntimeException;
+use Swoole\Timer as SwooleTimer;
+
+/** 由当前实例创建的定时器应通过同一实例清理。 */
 class Timer
 {
     use Singleton;
 
-    protected array $timerMap = [];
+    /** @var array<int, int|string|null> 定时器 ID => 名称 */
+    private array $timers = [];
+    /** @var array<int|string, int> 名称 => 定时器 ID */
+    private array $names = [];
 
-    function loop(int $ms, callable $callback, int|string|null $name = null, mixed ...$params): int
+    public function loop(int $ms, callable $callback, int|string|null $name = null, mixed ...$params): int
     {
-        $id = SWTimer::tick($ms, $callback, ...$params);
-        if ($name !== null) {
-            $this->timerMap[md5($name)] = $id;
+        $id = SwooleTimer::tick($ms, $callback, ...$params);
+        if ($id === false) {
+            throw new RuntimeException('Cannot start repeating timer');
         }
+        if ($name !== null) {
+            $this->clearByName($name);
+            $this->names[$name] = $id;
+        }
+        $this->timers[$id] = $name;
         return $id;
     }
 
-    function clear(int|string $timerIdOrName): bool
+    public function after(int $ms, callable $callback, mixed ...$params): int
     {
-        $tid = null;
-        if(is_numeric($timerIdOrName)){
-            $tid = $timerIdOrName;
-        }else if(isset($this->timerMap[md5($timerIdOrName)])){
-            $tid = $this->timerMap[md5($timerIdOrName)];
-            unset($this->timerMap[md5($timerIdOrName)]);
+        $id = SwooleTimer::after($ms, function () use (&$id, $callback, $params): void {
+            unset($this->timers[$id]);
+            $callback(...$params);
+        });
+        if ($id === false) {
+            throw new RuntimeException('Cannot start delayed timer');
         }
-        if($tid && SWTimer::info($tid)){
-            SWTimer::clear($tid);
-            return true;
+        $this->timers[$id] = null;
+        return $id;
+    }
+
+    /** 整数按 ID 清理，字符串（含数字字符串）按名称清理。 */
+    public function clear(int|string $timerIdOrName): bool
+    {
+        if (is_string($timerIdOrName)) {
+            return $this->clearByName($timerIdOrName);
         }
-        return false;
+        if (!array_key_exists($timerIdOrName, $this->timers)) {
+            return false;
+        }
+        $name = $this->timers[$timerIdOrName];
+        if ($name !== null) {
+            unset($this->names[$name]);
+        }
+        unset($this->timers[$timerIdOrName]);
+        return SwooleTimer::clear($timerIdOrName);
     }
 
-    function clearAll(): bool
+    public function clearByName(int|string $name): bool
     {
-        $this->timerMap = [];
-        SWTimer::clearAll();
-        return true;
+        return isset($this->names[$name]) && $this->clear($this->names[$name]);
     }
 
-    function after(int $ms, callable $callback, mixed ...$params): int
+    public function clearAll(): bool
     {
-        return SWTimer::after($ms, $callback, ...$params);
+        $success = true;
+        foreach ($this->list() as $id) {
+            if (!$this->clear($id)) {
+                $success = false;
+            }
+        }
+        return $success;
     }
 
-    function list():array 
+    /** @return list<int> */
+    public function list(): array
     {
-        return iterator_to_array(SWTimer::list());
+        return array_keys($this->timers);
     }
 }

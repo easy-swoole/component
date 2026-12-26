@@ -1,27 +1,15 @@
 <?php
-/**
- * Created by PhpStorm.
- * User: yf
- * Date: 2018/5/24
- * Time: 下午3:56
- */
+
+declare(strict_types=1);
 
 namespace EasySwoole\Component;
 
-
 trait Singleton
 {
-    private static ?self $instance = null;
-
-    /**
-     * @param mixed ...$args
-     * @return static
-     */
-    static function getInstance(mixed ...$args):static
+    public static function getInstance(mixed ...$args): static
     {
-        if(!isset(static::$instance)){
-            static::$instance = new static(...$args);
-        }
-        return static::$instance;
+        // 继承同一个工厂方法的子类也应各自持有实例。
+        static $instances = [];
+        return $instances[static::class] ??= new static(...$args);
     }
 }

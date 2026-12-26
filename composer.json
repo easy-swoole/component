@@ -1,10 +1,15 @@
 {
     "name": "easyswoole/component",
     "type": "library",
-    "description": "easyswoole component",
-    "keywords" : ["swoole", "framework", "async","easyswoole"],
-    "homepage" : "https://www.easyswoole.com/",
-    "license" : "Apache-2.0",
+    "description": "EasySwoole containers, events, coroutine utilities, shared memory and timers",
+    "keywords": [
+        "swoole",
+        "framework",
+        "async",
+        "easyswoole"
+    ],
+    "homepage": "https://www.easyswoole.com/",
+    "license": "Apache-2.0",
     "authors": [
         {
             "name": "YF",
@@ -12,17 +17,23 @@
         }
     ],
     "require": {
-        "php": ">=8.1.0",
-        "ext-swoole":"*",
-        "easyswoole/spl": "^2.0"
+        "php": "^8.2",
+        "ext-swoole": ">=6.2.0"
     },
     "require-dev": {
-        "easyswoole/swoole-ide-helper": "^1.0",
-        "phpunit/phpunit": "^13.4"
+        "easyswoole/swoole-ide-helper": "^1.2",
+        "phpunit/phpunit": "^11.5 || ^12.5 || ^13.4"
+    },
+    "suggest": {
+        "ext-msgpack": "Enables MessagePack serialization in TableStorage"
     },
     "autoload": {
         "psr-4": {
-            "EasySwoole\\Component\\": "src/",
+            "EasySwoole\\Component\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
             "EasySwoole\\Component\\Tests\\": "tests/"
         }
     },
