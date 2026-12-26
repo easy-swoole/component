@@ -7,10 +7,8 @@ namespace EasySwoole\Component\Coroutine;
 use Closure;
 use InvalidArgumentException;
 use LogicException;
-use RuntimeException;
 use Swoole\Coroutine;
 use Swoole\Coroutine\Channel;
-use Swoole\Coroutine\WaitGroup;
 use Throwable;
 
 /** 一个生产者、一个有界队列和固定数量的消费者。 */
@@ -66,19 +64,22 @@ final class Pipeline
 
         $this->deadline = $timeout > 0 ? hrtime(true) + $timeout * 1e9 : null;
         $this->queue = new Channel($this->capacity);
-        $workers = new WaitGroup();
+        $workers = new WaitGroup($this->concurrency + 1);
+        $consumer = $this->worker($this->consume(...));
+        for ($i = 0; $i < $this->concurrency; ++$i) {
+            $workers->add($consumer);
+        }
+        $workers->add($this->worker($this->produce(...)));
+
         try {
-            for ($i = 0; $i < $this->concurrency; ++$i) {
-                $this->startWorker($workers, $this->consume(...));
-            }
-            $this->startWorker($workers, $this->produce(...));
+            $workers->start();
         } catch (Throwable $error) {
             $this->interrupt();
             throw $error;
         }
 
         if ($this->deadline === null) {
-            $completed = $workers->wait();
+            $completed = $workers->wait(null);
         } else {
             // 阻塞回调可能让 done() 比超时定时器先唤醒等待者，返回前再核对截止时间。
             $remaining = ($this->deadline - hrtime(true)) / 1e9;
@@ -98,23 +99,16 @@ final class Pipeline
         return $this->deadline !== null && hrtime(true) >= $this->deadline;
     }
 
-    private function startWorker(WaitGroup $workers, Closure $work): void
+    private function worker(Closure $work): Closure
     {
-        $workers->add();
-        $cid = Coroutine::create(function () use ($workers, $work): void {
-            // 生产者和消费者各自的业务 defer 执行完再通知等待者。
-            Coroutine::defer(static fn () => $workers->done());
+        return function () use ($work): void {
             try {
                 $work();
             } catch (Throwable $error) {
                 $this->failure ??= $error;
                 $this->interrupt();
             }
-        });
-        if ($cid === false) {
-            $workers->done();
-            throw new RuntimeException('Cannot start pipeline worker');
-        }
+        };
     }
 
     private function produce(): void

@@ -176,6 +176,31 @@ Swoole\Coroutine\run(function () {
 
 锁的作用域是当前进程。持有者重复加锁只需解锁一次，其他协程无法解锁。同一次持锁期间，重复调用 `deferLock()` 只注册一次延迟释放。也可以先调用 `lock()`，再调用 `deferLock()`。手动管理锁时请在 `finally` 中释放。
 
+### WaitGroup
+
+`EasySwoole\Component\Coroutine\WaitGroup` 用于等待一批任务完成。`add($callback)` 只登记回调，`start()` 为每个回调创建协程。省略 `start()` 时，`wait()` 会自动启动这批任务。
+
+```php
+use EasySwoole\Component\Coroutine\WaitGroup;
+use Swoole\Coroutine;
+
+Coroutine\run(function () {
+    $group = new WaitGroup();
+    $group->add(static fn () => Coroutine::sleep(0.01));
+    $group->add(static fn () => Coroutine::sleep(0.02));
+    $group->start();
+
+    $completed = $group->wait(1.0);
+    $finished = $group->successNum(); // 等待期间确认完成的任务数
+    $pending = $group->count();       // 尚未完成的任务数
+});
+```
+
+- 回调协程执行完业务 `defer` 后，组件自动调用 `done()`。无参数的 `add()` 登记手动任务，启动后由调用者为每个手动任务调用一次 `done()`。
+- 每个实例只处理一批任务。启动后不能继续添加任务，`start()` 和 `wait()` 各最多调用一次。
+- `wait()` 默认等待 15 秒，传入 `null` 或非正数表示不限时。全部完成返回 `true`，超时返回 `false`。超时后任务可以继续执行，`count()` 会随之更新，`successNum()` 保留等待结束时的计数。
+- 构造参数 `size` 设置内部通知通道的初始容量。需要限制并发数或按任务名收集结果时，请使用 `Parallel`。
+
 ### Parallel
 
 已知所有任务时，使用 `Parallel` 限制同时执行的任务数。每个任务在独立协程中运行，同名任务在启动前可以覆盖。
@@ -202,7 +227,7 @@ Coroutine\run(function () {
 
 ### Pipeline
 
-任务持续产生时，使用一个生产者和固定数量的消费者。队列容量限制等待处理的任务数，队列满时生产者会等待。
+`Pipeline` 通过组件的 `WaitGroup` 统一启动和等待一个生产者及固定数量的消费者。队列容量限制等待处理的任务数，队列满时生产者会等待。`run()` 默认不限时。
 
 ```php
 use EasySwoole\Component\Coroutine\Pipeline;
@@ -227,7 +252,7 @@ Coroutine\run(function () {
 - `interrupt()` 停止调度，丢弃尚未开始的任务，等待在途回调完成后 `run()` 返回 `false`。生产或消费异常也会停止调度，清理后向调用者抛出首个异常。
 - 超时会结束等待，已进入的业务回调及其清理逻辑可继续运行。业务回调中的阻塞操作需要自行设置超时。
 
-`Parallel` 和 `Pipeline` 实例均只能运行一次。超时单位为秒，省略或传入非正数表示不限时。协程调度无法抢占阻塞的业务代码。只需要等待一组协程结束时可直接使用 `Swoole\Coroutine\WaitGroup`，在启动前调用 `add()`，在协程的 `finally` 中调用 `done()`。
+`Parallel` 和 `Pipeline` 实例均只能运行一次。超时单位为秒，省略或传入非正数表示不限时。协程调度无法抢占阻塞的业务代码。
 
 ## 共享内存
 
